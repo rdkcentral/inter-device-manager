@@ -154,10 +154,37 @@ int load_certificate(SSL_CTX* ctx)
     if ( !SSL_CTX_check_private_key(ctx) )
     {
         CcspTraceError(("(%s:%d) Error in verifying privat key with certificate file\n", __FUNCTION__, __LINE__));
+        return -1;
     }
 
     CcspTraceInfo(("(%s:%d)Certificate & private key loaded successfully\n", __FUNCTION__, __LINE__));
 
+    return 0;
+}
+
+static int configure_peer_verification(SSL_CTX* ctx, int require_peer_certificate)
+{
+    int verify_mode = SSL_VERIFY_PEER;
+    const char *ca_file = g_sslCA[0] != '\0' ? g_sslCA : NULL;
+    const char *ca_dir = g_sslCaDir[0] != '\0' ? g_sslCaDir : NULL;
+
+    if (ca_file == NULL && ca_dir == NULL)
+    {
+        CcspTraceError(("(%s:%d) No CA file or directory configured\n", __FUNCTION__, __LINE__));
+        return -1;
+    }
+
+    if (SSL_CTX_load_verify_locations(ctx, ca_file, ca_dir) != 1)
+    {
+        CcspTraceError(("(%s:%d) Failed to load peer CA locations\n", __FUNCTION__, __LINE__));
+        return -1;
+    }
+
+    if (require_peer_certificate)
+    {
+        verify_mode |= SSL_VERIFY_FAIL_IF_NO_PEER_CERT;
+    }
+    SSL_CTX_set_verify(ctx, verify_mode, NULL);
     return 0;
 }
 
@@ -295,6 +322,11 @@ void *tcp_server_thread(void *arg)
         CcspTraceError(("(%s:%d) SSL ctx creation failed!!\n", __FUNCTION__, __LINE__));
         return NULL;
     }
+    if (configure_peer_verification(ctx, 1) != 0) {
+        SSL_CTX_free(ctx);
+        close(master_sock_fd);
+        return NULL;
+    }
     if (load_certificate(ctx) == -1) {
         CcspTraceError(("(%s:%d) Can't use certificate now!!\n", __FUNCTION__, __LINE__));
         SSL_CTX_free(ctx);
@@ -418,15 +450,24 @@ void *tcp_server_thread(void *arg)
                 ssl[sock_index] = SSL_new(ctx);
                 if (ssl[sock_index] != NULL)
                 {
-                    SSL_set_fd(ssl[sock_index], client_socket[sock_index]);
-                    if (SSL_accept(ssl[sock_index]) <= 0)
+                    if (SSL_set_fd(ssl[sock_index], client_socket[sock_index]) != 1 ||
+                        SSL_accept(ssl[sock_index]) <= 0 ||
+                        SSL_get_verify_result(ssl[sock_index]) != X509_V_OK)
                     {
-                        CcspTraceError(("(%s:%d)SSL handshake failed\n", __FUNCTION__, __LINE__));
+                        CcspTraceError(("(%s:%d) Mutual TLS handshake or peer certificate verification failed\n", __FUNCTION__, __LINE__));
+                        SSL_free(ssl[sock_index]);
+                        ssl[sock_index] = NULL;
+                        close(client_socket[sock_index]);
+                        client_socket[sock_index] = 0;
+                        continue;
                     }
                 }
                 else
                 {
                     CcspTraceError(("(%s:%d) SSL session creation failed for client (%d)\n", __FUNCTION__, __LINE__, c_fd));
+                    close(client_socket[sock_index]);
+                    client_socket[sock_index] = 0;
+                    continue;
                 }
             }
 #endif
@@ -554,34 +595,43 @@ int open_remote_connection(connection_config_t* connectionConf, int (*connection
 
     //TODO: check for dynamic allocation
     connection_info_t conn_info;
+    memset(&conn_info, 0, sizeof(conn_info));
     conn_info.conn = client_sockfd;
 #ifndef IDM_DEBUG
-    conn_info.enc.ctx = NULL;
-    conn_info.enc.ssl = NULL;
-
-    // Client encryption
-    conn_info.enc.ssl = NULL;
     if (!ssl_lib_init) {
         ssl_lib_init = true;
         SSL_library_init();
     }
     if ((conn_info.enc.ctx = init_ctx()) == NULL) {
         CcspTraceError(("(%s:%d) SSL ctx creation failed!!\n", __FUNCTION__, __LINE__));
+        close(client_sockfd);
+        return -1;
+    }
+    if (configure_peer_verification(conn_info.enc.ctx, 0) != 0 ||
+        load_certificate(conn_info.enc.ctx) != 0) {
+        CcspTraceError(("(%s:%d) Failed to configure mutual TLS client context\n", __FUNCTION__, __LINE__));
+        SSL_CTX_free(conn_info.enc.ctx);
+        close(client_sockfd);
         return -1;
     }
     if ((conn_info.enc.ssl = SSL_new(conn_info.enc.ctx)) == NULL) {
         CcspTraceError(("(%s:%d) SSL session creation failed!!\n", __FUNCTION__, __LINE__));
+        SSL_CTX_free(conn_info.enc.ctx);
+        close(client_sockfd);
         return -1;
     }
-    SSL_set_fd(conn_info.enc.ssl, client_sockfd);
-    if (SSL_connect(conn_info.enc.ssl) > 0) {
-        CcspTraceInfo(("Encryption status is set to true"));
-        enc_status = true;
-    }
-    else
+    if (SSL_set_fd(conn_info.enc.ssl, client_sockfd) != 1 ||
+        SSL_connect(conn_info.enc.ssl) <= 0 ||
+        SSL_get_verify_result(conn_info.enc.ssl) != X509_V_OK)
     {
-        CcspTraceInfo(("Encryption status is set to false"));
+        CcspTraceError(("(%s:%d) Mutual TLS handshake or peer certificate verification failed\n", __FUNCTION__, __LINE__));
+        SSL_free(conn_info.enc.ssl);
+        SSL_CTX_free(conn_info.enc.ctx);
+        close(client_sockfd);
+        return -1;
     }
+    CcspTraceInfo(("Mutual TLS connection established"));
+    enc_status = true;
 #else
     CcspTraceError(("(%s:%d) Refactor Disabled. Continue Connection without encryption\n", __FUNCTION__, __LINE__));
     enc_status = true;
