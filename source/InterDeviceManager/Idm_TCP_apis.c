@@ -16,7 +16,6 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
-#include <ctype.h>
 #include <net/if.h>
 #include <sys/ioctl.h>
 #include "Idm_TCP_apis.h"
@@ -164,35 +163,7 @@ int load_certificate(SSL_CTX* ctx)
     return 0;
 }
 
-// Builds the expected certificate DNS SAN "<mac without colons, lowercase>.idm" from "AA:BB:CC:DD:EE:FF"
-static int build_peer_identity(const char *mac_addr, char *identity, size_t size)
-{
-    size_t i, n = 0;
-
-    if (mac_addr == NULL || strlen(mac_addr) != 17 || size < 17)
-    {
-        return -1;
-    }
-    for (i = 0; i < 17; i++)
-    {
-        if ((i % 3) == 2)
-        {
-            if (mac_addr[i] != ':')
-            {
-                return -1;
-            }
-        }
-        else if (isxdigit((unsigned char)mac_addr[i]))
-        {
-            identity[n++] = tolower((unsigned char)mac_addr[i]);
-        }
-        else
-        {
-            return -1;
-        }
-    }
-    return snprintf(identity + n, size - n, ".idm") < (int)(size - n) ? 0 : -1;
-}
+#define IDM_PEER_CERT_IDENTITY "idm_xpki_cert"
 
 static int configure_peer_verification(SSL_CTX* ctx, int require_peer_certificate)
 {
@@ -641,7 +612,6 @@ int open_remote_connection(connection_config_t* connectionConf, int (*connection
 
     //TODO: check for dynamic allocation
     connection_info_t conn_info;
-    char peer_identity[32];
     memset(&conn_info, 0, sizeof(conn_info));
     conn_info.conn = client_sockfd;
 #ifndef IDM_DEBUG
@@ -667,9 +637,8 @@ int open_remote_connection(connection_config_t* connectionConf, int (*connection
         close(client_sockfd);
         return -1;
     }
-    // Bind the expected peer identity: the certificate must carry a DNS SAN derived from the device MAC
-    if (build_peer_identity(connectionConf->device->mac_addr, peer_identity, sizeof(peer_identity)) != 0 ||
-        X509_VERIFY_PARAM_set1_host(SSL_get0_param(conn_info.enc.ssl), peer_identity, 0) != 1)
+    // The peer certificate must carry the provisioned IDM identity as a DNS SAN
+    if (X509_VERIFY_PARAM_set1_host(SSL_get0_param(conn_info.enc.ssl), IDM_PEER_CERT_IDENTITY, 0) != 1)
     {
         CcspTraceError(("(%s:%d) Failed to set expected peer identity for certificate verification\n", __FUNCTION__, __LINE__));
         SSL_free(conn_info.enc.ssl);
