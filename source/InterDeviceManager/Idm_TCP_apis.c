@@ -16,11 +16,13 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
+#include <ctype.h>
 #include <net/if.h>
 #include <sys/ioctl.h>
 #include "Idm_TCP_apis.h"
 #include <openssl/ssl.h>
 #include <openssl/err.h>
+#include <openssl/x509_vfy.h>
 #ifdef ENABLE_HW_CERT_USAGE
 #include "rdkconfig.h"
 #endif
@@ -154,6 +156,7 @@ int load_certificate(SSL_CTX* ctx)
     if ( !SSL_CTX_check_private_key(ctx) )
     {
         CcspTraceError(("(%s:%d) Error in verifying privat key with certificate file\n", __FUNCTION__, __LINE__));
+        return -1;
     }
 
     CcspTraceInfo(("(%s:%d)Certificate & private key loaded successfully\n", __FUNCTION__, __LINE__));
@@ -161,13 +164,98 @@ int load_certificate(SSL_CTX* ctx)
     return 0;
 }
 
+// Builds the expected certificate DNS SAN "<mac without colons, lowercase>.idm" from "AA:BB:CC:DD:EE:FF"
+static int build_peer_identity(const char *mac_addr, char *identity, size_t size)
+{
+    size_t i, n = 0;
+
+    if (mac_addr == NULL || strlen(mac_addr) != 17 || size < 17 + 4 + 1)
+    {
+        return -1;
+    }
+    for (i = 0; i < 17; i++)
+    {
+        if ((i % 3) == 2)
+        {
+            if (mac_addr[i] != ':')
+            {
+                return -1;
+            }
+        }
+        else if (isxdigit((unsigned char)mac_addr[i]))
+        {
+            identity[n++] = tolower((unsigned char)mac_addr[i]);
+        }
+        else
+        {
+            return -1;
+        }
+    }
+    memcpy(identity + n, ".idm", sizeof(".idm"));
+    return 0;
+}
+
+// Requires the peer certificate to carry the DNS SAN derived from the given MAC
+static int set_expected_peer_identity(SSL *ssl, const char *mac_addr)
+{
+    char identity[32];
+
+    if (build_peer_identity(mac_addr, identity, sizeof(identity)) != 0 ||
+        X509_VERIFY_PARAM_set1_host(SSL_get0_param(ssl), identity, 0) != 1)
+    {
+        CcspTraceError(("(%s:%d) Failed to set expected peer identity for certificate verification\n", __FUNCTION__, __LINE__));
+        return -1;
+    }
+    return 0;
+}
+
+static int configure_peer_verification(SSL_CTX* ctx, int require_peer_certificate)
+{
+    int verify_mode = SSL_VERIFY_PEER;
+    const char *ca_file = g_sslCA[0] != '\0' ? g_sslCA : NULL;
+    const char *ca_dir = g_sslCaDir[0] != '\0' ? g_sslCaDir : NULL;
+
+#ifdef ENABLE_HW_CERT_USAGE
+    const char *se_ca = g_sslSeCA[0] != '\0' ? g_sslSeCA : NULL;
+#else
+    const char *se_ca = NULL;
+#endif
+
+    if (ca_file == NULL && ca_dir == NULL && se_ca == NULL)
+    {
+        CcspTraceError(("(%s:%d) No CA file or directory configured\n", __FUNCTION__, __LINE__));
+        return -1;
+    }
+
+    if ((ca_file != NULL || ca_dir != NULL) &&
+        SSL_CTX_load_verify_locations(ctx, ca_file, ca_dir) != 1)
+    {
+        CcspTraceError(("(%s:%d) Failed to load peer CA locations\n", __FUNCTION__, __LINE__));
+        return -1;
+    }
+
+    // Peers may present either the SE or the generic certificate, so trust both CAs
+    if (se_ca != NULL && SSL_CTX_load_verify_locations(ctx, se_ca, NULL) != 1)
+    {
+        CcspTraceError(("(%s:%d) Failed to load SE CA file\n", __FUNCTION__, __LINE__));
+        return -1;
+    }
+
+    if (require_peer_certificate)
+    {
+        verify_mode |= SSL_VERIFY_FAIL_IF_NO_PEER_CERT;
+    }
+    SSL_CTX_set_verify(ctx, verify_mode, NULL);
+    return 0;
+}
+
 // This function will check if mac_address and ip_address of client is matching
 // with discovered list
-int verify_client(char *interface, char *ip_address, unsigned int *sock_index)
+int verify_client(char *interface, char *ip_address, unsigned int *sock_index, char *peer_mac, size_t peer_mac_size)
 {
     char mac_address[MAC_ADDR_SIZE] = { 0 };
 
-    if(!ip_address || !interface || !sock_index)
+    if(!ip_address || !interface || !sock_index || !peer_mac || peer_mac_size < MAC_ADDR_SIZE)
     {
         return -1;
     }
@@ -204,6 +292,7 @@ int verify_client(char *interface, char *ip_address, unsigned int *sock_index)
                 /*xupnp discovery callback will update stRemoteDeviceInfo.Index whenever a new client(MAC) is discovered
                  stRemoteDeviceInfo.Index will be 2 for the first discovered device */
                 *sock_index = remoteDevice->stRemoteDeviceInfo.Index - 2;
+                snprintf(peer_mac, peer_mac_size, "%s", remoteDevice->stRemoteDeviceInfo.MAC);
                 IdmMgrDml_GetConfigData_release(pidmDmlInfo);
                 return 1;
             }
@@ -241,6 +330,7 @@ void *tcp_server_thread(void *arg)
     unsigned int counter = 0;
     int verify_status = 0;
     unsigned int sock_index = 0;
+    char peer_mac[MAC_ADDR_SIZE] = { 0 };
 
     callback_recv rcv_cb = ta->cb;
     strncpy_s(interface, sizeof(interface), ta->interface, INTF_SIZE);
@@ -293,6 +383,11 @@ void *tcp_server_thread(void *arg)
     }
     if ((ctx = init_ctx()) == NULL) {
         CcspTraceError(("(%s:%d) SSL ctx creation failed!!\n", __FUNCTION__, __LINE__));
+        return NULL;
+    }
+    if (configure_peer_verification(ctx, 1) != 0) {
+        SSL_CTX_free(ctx);
+        close(master_sock_fd);
         return NULL;
     }
     if (load_certificate(ctx) == -1) {
@@ -364,7 +459,7 @@ void *tcp_server_thread(void *arg)
             counter = 0;
             while(1)
             {
-                verify_status = verify_client(interface, inet_ntoa(client.sin_addr), &sock_index);
+                verify_status = verify_client(interface, inet_ntoa(client.sin_addr), &sock_index, peer_mac, sizeof(peer_mac));
                 // exit if it returns errors(-1) or if it returns 1(found the client)
                 if(verify_status == 1 || verify_status == -1)
                 {
@@ -418,15 +513,26 @@ void *tcp_server_thread(void *arg)
                 ssl[sock_index] = SSL_new(ctx);
                 if (ssl[sock_index] != NULL)
                 {
-                    SSL_set_fd(ssl[sock_index], client_socket[sock_index]);
-                    if (SSL_accept(ssl[sock_index]) <= 0)
+                    // The client certificate must identify the MAC resolved for its source address
+                    if (set_expected_peer_identity(ssl[sock_index], peer_mac) != 0 ||
+                        SSL_set_fd(ssl[sock_index], client_socket[sock_index]) != 1 ||
+                        SSL_accept(ssl[sock_index]) <= 0 ||
+                        SSL_get_verify_result(ssl[sock_index]) != X509_V_OK)
                     {
-                        CcspTraceError(("(%s:%d)SSL handshake failed\n", __FUNCTION__, __LINE__));
+                        CcspTraceError(("(%s:%d) Mutual TLS handshake or peer certificate verification failed\n", __FUNCTION__, __LINE__));
+                        SSL_free(ssl[sock_index]);
+                        ssl[sock_index] = NULL;
+                        close(client_socket[sock_index]);
+                        client_socket[sock_index] = 0;
+                        continue;
                     }
                 }
                 else
                 {
                     CcspTraceError(("(%s:%d) SSL session creation failed for client (%d)\n", __FUNCTION__, __LINE__, c_fd));
+                    close(client_socket[sock_index]);
+                    client_socket[sock_index] = 0;
+                    continue;
                 }
             }
 #endif
@@ -554,34 +660,51 @@ int open_remote_connection(connection_config_t* connectionConf, int (*connection
 
     //TODO: check for dynamic allocation
     connection_info_t conn_info;
+    memset(&conn_info, 0, sizeof(conn_info));
     conn_info.conn = client_sockfd;
 #ifndef IDM_DEBUG
-    conn_info.enc.ctx = NULL;
-    conn_info.enc.ssl = NULL;
-
-    // Client encryption
-    conn_info.enc.ssl = NULL;
     if (!ssl_lib_init) {
         ssl_lib_init = true;
         SSL_library_init();
     }
     if ((conn_info.enc.ctx = init_ctx()) == NULL) {
         CcspTraceError(("(%s:%d) SSL ctx creation failed!!\n", __FUNCTION__, __LINE__));
+        close(client_sockfd);
+        return -1;
+    }
+    if (configure_peer_verification(conn_info.enc.ctx, 0) != 0 ||
+        load_certificate(conn_info.enc.ctx) != 0) {
+        CcspTraceError(("(%s:%d) Failed to configure mutual TLS client context\n", __FUNCTION__, __LINE__));
+        SSL_CTX_free(conn_info.enc.ctx);
+        close(client_sockfd);
         return -1;
     }
     if ((conn_info.enc.ssl = SSL_new(conn_info.enc.ctx)) == NULL) {
         CcspTraceError(("(%s:%d) SSL session creation failed!!\n", __FUNCTION__, __LINE__));
+        SSL_CTX_free(conn_info.enc.ctx);
+        close(client_sockfd);
         return -1;
     }
-    SSL_set_fd(conn_info.enc.ssl, client_sockfd);
-    if (SSL_connect(conn_info.enc.ssl) > 0) {
-        CcspTraceInfo(("Encryption status is set to true"));
-        enc_status = true;
-    }
-    else
+    // The server certificate must identify the discovered device
+    if (set_expected_peer_identity(conn_info.enc.ssl, connectionConf->device->mac_addr) != 0)
     {
-        CcspTraceInfo(("Encryption status is set to false"));
+        SSL_free(conn_info.enc.ssl);
+        SSL_CTX_free(conn_info.enc.ctx);
+        close(client_sockfd);
+        return -1;
     }
+    if (SSL_set_fd(conn_info.enc.ssl, client_sockfd) != 1 ||
+        SSL_connect(conn_info.enc.ssl) <= 0 ||
+        SSL_get_verify_result(conn_info.enc.ssl) != X509_V_OK)
+    {
+        CcspTraceError(("(%s:%d) Mutual TLS handshake or peer certificate verification failed\n", __FUNCTION__, __LINE__));
+        SSL_free(conn_info.enc.ssl);
+        SSL_CTX_free(conn_info.enc.ctx);
+        close(client_sockfd);
+        return -1;
+    }
+    CcspTraceInfo(("Mutual TLS connection established"));
+    enc_status = true;
 #else
     CcspTraceError(("(%s:%d) Refactor Disabled. Continue Connection without encryption\n", __FUNCTION__, __LINE__));
     enc_status = true;
