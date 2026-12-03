@@ -21,6 +21,7 @@
 #include "Idm_TCP_apis.h"
 #include <openssl/ssl.h>
 #include <openssl/err.h>
+#include <openssl/x509_vfy.h>
 #ifdef ENABLE_HW_CERT_USAGE
 #include "rdkconfig.h"
 #endif
@@ -630,6 +631,15 @@ int open_remote_connection(connection_config_t* connectionConf, int (*connection
     }
     if ((conn_info.enc.ssl = SSL_new(conn_info.enc.ctx)) == NULL) {
         CcspTraceError(("(%s:%d) SSL session creation failed!!\n", __FUNCTION__, __LINE__));
+        SSL_CTX_free(conn_info.enc.ctx);
+        close(client_sockfd);
+        return -1;
+    }
+    // Bind the expected peer identity: the certificate SAN must contain the target device IP
+    if (X509_VERIFY_PARAM_set1_ip_asc(SSL_get0_param(conn_info.enc.ssl), connectionConf->device->ipv4_addr) != 1)
+    {
+        CcspTraceError(("(%s:%d) Failed to set expected peer IP for certificate verification\n", __FUNCTION__, __LINE__));
+        SSL_free(conn_info.enc.ssl);
         SSL_CTX_free(conn_info.enc.ctx);
         close(client_sockfd);
         return -1;
