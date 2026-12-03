@@ -292,7 +292,7 @@ int verify_client(char *interface, char *ip_address, unsigned int *sock_index, c
                 /*xupnp discovery callback will update stRemoteDeviceInfo.Index whenever a new client(MAC) is discovered
                  stRemoteDeviceInfo.Index will be 2 for the first discovered device */
                 *sock_index = remoteDevice->stRemoteDeviceInfo.Index - 2;
-                snprintf(peer_mac, peer_mac_size, "%s", mac_address);
+                snprintf(peer_mac, peer_mac_size, "%s", remoteDevice->stRemoteDeviceInfo.MAC);
                 IdmMgrDml_GetConfigData_release(pidmDmlInfo);
                 return 1;
             }
