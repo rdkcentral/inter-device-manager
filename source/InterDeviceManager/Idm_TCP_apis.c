@@ -168,15 +168,29 @@ static int configure_peer_verification(SSL_CTX* ctx, int require_peer_certificat
     const char *ca_file = g_sslCA[0] != '\0' ? g_sslCA : NULL;
     const char *ca_dir = g_sslCaDir[0] != '\0' ? g_sslCaDir : NULL;
 
-    if (ca_file == NULL && ca_dir == NULL)
+#ifdef ENABLE_HW_CERT_USAGE
+    const char *se_ca = g_sslSeCA[0] != '\0' ? g_sslSeCA : NULL;
+#else
+    const char *se_ca = NULL;
+#endif
+
+    if (ca_file == NULL && ca_dir == NULL && se_ca == NULL)
     {
         CcspTraceError(("(%s:%d) No CA file or directory configured\n", __FUNCTION__, __LINE__));
         return -1;
     }
 
-    if (SSL_CTX_load_verify_locations(ctx, ca_file, ca_dir) != 1)
+    if ((ca_file != NULL || ca_dir != NULL) &&
+        SSL_CTX_load_verify_locations(ctx, ca_file, ca_dir) != 1)
     {
         CcspTraceError(("(%s:%d) Failed to load peer CA locations\n", __FUNCTION__, __LINE__));
+        return -1;
+    }
+
+    // Peers may present either the SE or the generic certificate, so trust both CAs
+    if (se_ca != NULL && SSL_CTX_load_verify_locations(ctx, se_ca, NULL) != 1)
+    {
+        CcspTraceError(("(%s:%d) Failed to load SE CA file\n", __FUNCTION__, __LINE__));
         return -1;
     }
 
