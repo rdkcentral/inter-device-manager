@@ -23,6 +23,7 @@
 #include <openssl/ssl.h>
 #include <openssl/err.h>
 #include <openssl/x509_vfy.h>
+#include <openssl/x509v3.h>
 #ifdef ENABLE_HW_CERT_USAGE
 #include "rdkconfig.h"
 #endif
@@ -60,6 +61,9 @@ SSL_CTX* init_ctx(void)
     OpenSSL_add_all_algorithms();
     SSL_load_error_strings();
     ctx = SSL_CTX_new(SSLv23_method());
+    if (ctx != NULL) {
+        SSL_CTX_set_min_proto_version(ctx, TLS1_2_VERSION);
+    }
     //SSL_CTX_set_options(ctx, SSL_OP_NO_TICKET);
     //SSL_CTX_set_options(ctx, SSL_OP_NO_SSLv2);
     return ctx;
@@ -164,80 +168,117 @@ int load_certificate(SSL_CTX* ctx)
     return 0;
 }
 
-// Builds the expected certificate DNS SAN "<mac without colons, lowercase>.idm" from "AA:BB:CC:DD:EE:FF"
-static int build_peer_identity(const char *mac_addr, char *identity, size_t size)
+// Strip separators and lowercase a MAC into 12 hex digits. Returns 0 on success.
+static int normalize_mac(const char *in, char out[13])
 {
-    size_t i, n = 0;
-
-    if (mac_addr == NULL || strlen(mac_addr) != 17 || size < 17 + 4 + 1)
+    int n = 0;
+    for (; in != NULL && *in != '\0'; in++)
     {
-        return -1;
-    }
-    for (i = 0; i < 17; i++)
-    {
-        if ((i % 3) == 2)
+        if (*in == ':' || *in == '-')
         {
-            if (mac_addr[i] != ':')
-            {
-                return -1;
-            }
+            continue;
         }
-        else if (isxdigit((unsigned char)mac_addr[i]))
-        {
-            identity[n++] = tolower((unsigned char)mac_addr[i]);
-        }
-        else
+        if (!isxdigit((unsigned char)*in) || n >= 12)
         {
             return -1;
         }
+        out[n++] = (char)tolower((unsigned char)*in);
     }
-    memcpy(identity + n, ".idm", sizeof(".idm"));
-    return 0;
+    out[n] = '\0';
+    return (n == 12) ? 0 : -1;
 }
 
-// Requires the peer certificate to carry the DNS SAN derived from the given MAC
-static int set_expected_peer_identity(SSL *ssl, const char *mac_addr)
+// Extender certificates carry the device MAC in a DNS SAN of the form
+// "<12 hex digits>-<model>.xcal.tv". If the peer certificate has such a name it must
+// equal the MAC of the device we believe we are talking to. Gateway certificates only
+// carry the model and cannot be bound per device, so they are accepted on CA trust alone.
+static int peer_matches_mac(SSL *ssl, const char *expected_mac)
 {
-    char identity[32];
+    char expected[13];
+    int bound = 0, match = 0, i;
+    X509 *peer = SSL_get_peer_certificate(ssl);
+    GENERAL_NAMES *names = NULL;
 
-    if (build_peer_identity(mac_addr, identity, sizeof(identity)) != 0 ||
-        X509_VERIFY_PARAM_set1_host(SSL_get0_param(ssl), identity, 0) != 1)
+    if (peer == NULL)
     {
-        CcspTraceError(("(%s:%d) Failed to set expected peer identity for certificate verification\n", __FUNCTION__, __LINE__));
-        return -1;
+        CcspTraceError(("(%s:%d) Peer did not present a certificate\n", __FUNCTION__, __LINE__));
+        return 0;
     }
-    return 0;
+    if (SSL_get_verify_result(ssl) != X509_V_OK)
+    {
+        CcspTraceError(("(%s:%d) Peer certificate verification failed: %ld\n", __FUNCTION__, __LINE__, SSL_get_verify_result(ssl)));
+        X509_free(peer);
+        return 0;
+    }
+    if (normalize_mac(expected_mac, expected) != 0)
+    {
+        CcspTraceError(("(%s:%d) Invalid expected MAC\n", __FUNCTION__, __LINE__));
+        X509_free(peer);
+        return 0;
+    }
+    names = X509_get_ext_d2i(peer, NID_subject_alt_name, NULL, NULL);
+    for (i = 0; names != NULL && i < sk_GENERAL_NAME_num(names); i++)
+    {
+        const GENERAL_NAME *gn = sk_GENERAL_NAME_value(names, i);
+        const char *dns;
+        int j, hex = 0;
+
+        if (gn->type != GEN_DNS)
+        {
+            continue;
+        }
+        dns = (const char *)ASN1_STRING_get0_data(gn->d.dNSName);
+        for (j = 0; j < 12 && dns[j] != '\0' && isxdigit((unsigned char)dns[j]); j++)
+        {
+            hex++;
+        }
+        if (hex != 12 || dns[12] != '-')
+        {
+            continue;
+        }
+        bound = 1;
+        if (strncasecmp(dns, expected, 12) == 0)
+        {
+            match = 1;
+            break;
+        }
+    }
+    GENERAL_NAMES_free(names);
+    X509_free(peer);
+
+    if (bound && !match)
+    {
+        CcspTraceError(("(%s:%d) Peer certificate MAC does not match expected device %s\n", __FUNCTION__, __LINE__, expected));
+        return 0;
+    }
+    return 1;
 }
 
 static int configure_peer_verification(SSL_CTX* ctx, int require_peer_certificate)
 {
     int verify_mode = SSL_VERIFY_PEER;
-    const char *ca_file = g_sslCA[0] != '\0' ? g_sslCA : NULL;
-    const char *ca_dir = g_sslCaDir[0] != '\0' ? g_sslCaDir : NULL;
-
-#ifdef ENABLE_HW_CERT_USAGE
-    const char *se_ca = g_sslSeCA[0] != '\0' ? g_sslSeCA : NULL;
-#else
-    const char *se_ca = NULL;
-#endif
-
-    if (ca_file == NULL && ca_dir == NULL && se_ca == NULL)
-    {
-        CcspTraceError(("(%s:%d) No CA file or directory configured\n", __FUNCTION__, __LINE__));
-        return -1;
-    }
+    int loaded = 0;
+    const char *ca_file = (g_sslCA[0] != '\0' && access(g_sslCA, R_OK) == 0) ? g_sslCA : NULL;
+    const char *ca_dir = (g_sslCaDir[0] != '\0' && access(g_sslCaDir, R_OK | X_OK) == 0) ? g_sslCaDir : NULL;
 
     if ((ca_file != NULL || ca_dir != NULL) &&
-        SSL_CTX_load_verify_locations(ctx, ca_file, ca_dir) != 1)
+        SSL_CTX_load_verify_locations(ctx, ca_file, ca_dir) == 1)
     {
-        CcspTraceError(("(%s:%d) Failed to load peer CA locations\n", __FUNCTION__, __LINE__));
-        return -1;
+        loaded = 1;
     }
 
+#ifdef ENABLE_HW_CERT_USAGE
     // Peers may present either the SE or the generic certificate, so trust both CAs
-    if (se_ca != NULL && SSL_CTX_load_verify_locations(ctx, se_ca, NULL) != 1)
+    if (g_sslSeCA[0] != '\0' && access(g_sslSeCA, R_OK) == 0 &&
+        SSL_CTX_load_verify_locations(ctx, g_sslSeCA, NULL) == 1)
     {
-        CcspTraceError(("(%s:%d) Failed to load SE CA file\n", __FUNCTION__, __LINE__));
+        loaded = 1;
+    }
+#endif
+
+    if (!loaded)
+    {
+        CcspTraceError(("(%s:%d) No usable CA file or directory, refusing TLS\n", __FUNCTION__, __LINE__));
         return -1;
     }
 
@@ -246,6 +287,7 @@ static int configure_peer_verification(SSL_CTX* ctx, int require_peer_certificat
         verify_mode |= SSL_VERIFY_FAIL_IF_NO_PEER_CERT;
     }
     SSL_CTX_set_verify(ctx, verify_mode, NULL);
+    SSL_CTX_set_verify_depth(ctx, 4);
     return 0;
 }
 
@@ -514,10 +556,9 @@ void *tcp_server_thread(void *arg)
                 if (ssl[sock_index] != NULL)
                 {
                     // The client certificate must identify the MAC resolved for its source address
-                    if (set_expected_peer_identity(ssl[sock_index], peer_mac) != 0 ||
-                        SSL_set_fd(ssl[sock_index], client_socket[sock_index]) != 1 ||
+                    if (SSL_set_fd(ssl[sock_index], client_socket[sock_index]) != 1 ||
                         SSL_accept(ssl[sock_index]) <= 0 ||
-                        SSL_get_verify_result(ssl[sock_index]) != X509_V_OK)
+                        !peer_matches_mac(ssl[sock_index], peer_mac))
                     {
                         CcspTraceError(("(%s:%d) Mutual TLS handshake or peer certificate verification failed\n", __FUNCTION__, __LINE__));
                         SSL_free(ssl[sock_index]);
@@ -685,17 +726,9 @@ int open_remote_connection(connection_config_t* connectionConf, int (*connection
         close(client_sockfd);
         return -1;
     }
-    // The server certificate must identify the discovered device
-    if (set_expected_peer_identity(conn_info.enc.ssl, connectionConf->device->mac_addr) != 0)
-    {
-        SSL_free(conn_info.enc.ssl);
-        SSL_CTX_free(conn_info.enc.ctx);
-        close(client_sockfd);
-        return -1;
-    }
     if (SSL_set_fd(conn_info.enc.ssl, client_sockfd) != 1 ||
         SSL_connect(conn_info.enc.ssl) <= 0 ||
-        SSL_get_verify_result(conn_info.enc.ssl) != X509_V_OK)
+        !peer_matches_mac(conn_info.enc.ssl, connectionConf->device->mac_addr))
     {
         CcspTraceError(("(%s:%d) Mutual TLS handshake or peer certificate verification failed\n", __FUNCTION__, __LINE__));
         SSL_free(conn_info.enc.ssl);
