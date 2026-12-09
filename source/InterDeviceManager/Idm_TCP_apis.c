@@ -573,7 +573,7 @@ int open_remote_connection(connection_config_t* connectionConf, int (*connection
         CcspTraceError(("(%s:%d) Can't use certificate now!!\n", __FUNCTION__, __LINE__));
         SSL_CTX_free(conn_info.enc.ctx);
         close(client_sockfd);
-        return NULL;
+        return -1;
     }
     if ((conn_info.enc.ssl = SSL_new(conn_info.enc.ctx)) == NULL) {
         CcspTraceError(("(%s:%d) SSL session creation failed!!\n", __FUNCTION__, __LINE__));
