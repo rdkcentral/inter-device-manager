@@ -138,6 +138,10 @@ int load_certificate(SSL_CTX* ctx)
             X509_free(x509);
             return -1;
         }
+
+        // The context holds its own references
+        EVP_PKEY_free(pkey);
+        X509_free(x509);
     }
     else
     {
