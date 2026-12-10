@@ -63,6 +63,34 @@ SSL_CTX* init_ctx(void)
     return ctx;
 }
 
+// Trust the operator CA(s) and require the peer to present a verifiable certificate
+static int load_peer_ca(SSL_CTX *ctx, int require_peer_cert)
+{
+    int loaded = 0;
+    const char *ca_file = (g_sslCA[0] != '\0' && access(g_sslCA, R_OK) == 0) ? g_sslCA : NULL;
+    const char *ca_dir = (g_sslCaDir[0] != '\0' && access(g_sslCaDir, R_OK | X_OK) == 0) ? g_sslCaDir : NULL;
+
+    if ((ca_file != NULL || ca_dir != NULL) &&
+        SSL_CTX_load_verify_locations(ctx, ca_file, ca_dir) == 1)
+    {
+        loaded = 1;
+    }
+#ifdef ENABLE_HW_CERT_USAGE
+    if (g_sslSeCA[0] != '\0' && access(g_sslSeCA, R_OK) == 0 &&
+        SSL_CTX_load_verify_locations(ctx, g_sslSeCA, NULL) == 1)
+    {
+        loaded = 1;
+    }
+#endif
+    if (!loaded)
+    {
+        CcspTraceError(("(%s:%d) No usable CA file or directory, refusing TLS\n", __FUNCTION__, __LINE__));
+        return -1;
+    }
+    SSL_CTX_set_verify(ctx, require_peer_cert ? (SSL_VERIFY_PEER | SSL_VERIFY_FAIL_IF_NO_PEER_CERT) : SSL_VERIFY_PEER, NULL);
+    return 0;
+}
+
 int load_certificate(SSL_CTX* ctx)
 {
 #ifdef ENABLE_HW_CERT_USAGE
@@ -110,6 +138,10 @@ int load_certificate(SSL_CTX* ctx)
             X509_free(x509);
             return -1;
         }
+
+        // The context holds its own references
+        EVP_PKEY_free(pkey);
+        X509_free(x509);
     }
     else
     {
@@ -295,7 +327,8 @@ void *tcp_server_thread(void *arg)
         CcspTraceError(("(%s:%d) SSL ctx creation failed!!\n", __FUNCTION__, __LINE__));
         return NULL;
     }
-    if (load_certificate(ctx) == -1) {
+    // Mutual TLS: clients must present a certificate signed by a trusted CA
+    if (load_certificate(ctx) == -1 || load_peer_ca(ctx, 1) == -1) {
         CcspTraceError(("(%s:%d) Can't use certificate now!!\n", __FUNCTION__, __LINE__));
         SSL_CTX_free(ctx);
         close(master_sock_fd);
@@ -419,14 +452,20 @@ void *tcp_server_thread(void *arg)
                 if (ssl[sock_index] != NULL)
                 {
                     SSL_set_fd(ssl[sock_index], client_socket[sock_index]);
-                    if (SSL_accept(ssl[sock_index]) <= 0)
+                    if (SSL_accept(ssl[sock_index]) <= 0 || SSL_get_verify_result(ssl[sock_index]) != X509_V_OK)
                     {
-                        CcspTraceError(("(%s:%d)SSL handshake failed\n", __FUNCTION__, __LINE__));
+                        CcspTraceError(("(%s:%d) SSL handshake or client certificate verification failed, rejecting client\n", __FUNCTION__, __LINE__));
+                        SSL_free(ssl[sock_index]);
+                        ssl[sock_index] = NULL;
+                        close(client_socket[sock_index]);
+                        client_socket[sock_index] = 0;
                     }
                 }
                 else
                 {
-                    CcspTraceError(("(%s:%d) SSL session creation failed for client (%d)\n", __FUNCTION__, __LINE__, c_fd));
+                    CcspTraceError(("(%s:%d) SSL session creation failed for client (%d)\n", __FUNCTION__, __LINE__, client_socket[sock_index]));
+                    close(client_socket[sock_index]);
+                    client_socket[sock_index] = 0;
                 }
             }
 #endif
@@ -569,18 +608,30 @@ int open_remote_connection(connection_config_t* connectionConf, int (*connection
         CcspTraceError(("(%s:%d) SSL ctx creation failed!!\n", __FUNCTION__, __LINE__));
         return -1;
     }
+    if (load_certificate(conn_info.enc.ctx) == -1 || load_peer_ca(conn_info.enc.ctx, 0) == -1) {
+        CcspTraceError(("(%s:%d) Can't use certificate now!!\n", __FUNCTION__, __LINE__));
+        SSL_CTX_free(conn_info.enc.ctx);
+        close(client_sockfd);
+        return -1;
+    }
     if ((conn_info.enc.ssl = SSL_new(conn_info.enc.ctx)) == NULL) {
         CcspTraceError(("(%s:%d) SSL session creation failed!!\n", __FUNCTION__, __LINE__));
+        SSL_CTX_free(conn_info.enc.ctx);
+        close(client_sockfd);
         return -1;
     }
     SSL_set_fd(conn_info.enc.ssl, client_sockfd);
-    if (SSL_connect(conn_info.enc.ssl) > 0) {
+    if (SSL_connect(conn_info.enc.ssl) > 0 && SSL_get_verify_result(conn_info.enc.ssl) == X509_V_OK) {
         CcspTraceInfo(("Encryption status is set to true"));
         enc_status = true;
     }
     else
     {
-        CcspTraceInfo(("Encryption status is set to false"));
+        CcspTraceError(("(%s:%d) TLS handshake or server certificate verification failed (%ld), dropping connection\n", __FUNCTION__, __LINE__, SSL_get_verify_result(conn_info.enc.ssl)));
+        SSL_free(conn_info.enc.ssl);
+        SSL_CTX_free(conn_info.enc.ctx);
+        close(client_sockfd);
+        return -1;
     }
 #else
     CcspTraceError(("(%s:%d) Refactor Disabled. Continue Connection without encryption\n", __FUNCTION__, __LINE__));
